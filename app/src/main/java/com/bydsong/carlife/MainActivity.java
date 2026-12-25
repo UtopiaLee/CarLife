@@ -74,6 +74,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
     private boolean autoReconnect = true;
     private boolean userManualDisconnect = false;
     private boolean surfaceReady = false;
+    private boolean discovering = false;
     private long lastMoveSendMs = 0L;
 
     private final StringBuilder logBuffer = new StringBuilder();
@@ -83,8 +84,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
         @Override
         public void run() {
             if (autoReconnect && !userManualDisconnect && !client.isRunning() && !isFinishing()) {
-                appendLog("自动重连中...");
-                startConnect();
+                appendLog("自动发现局域网/热点手机并重连...");
+                discoverAndConnect(true);
             }
         }
     };
@@ -175,10 +176,58 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
             }
         }
         if (autoReconnect && !userManualDisconnect && client != null && !client.isRunning()) {
-            appendLog("检测到车机连上 Wi-Fi 热点 (" + gw + ")，自动连接 CarWith...");
+            appendLog("检测到车机连上 Wi-Fi (" + gw + ")，开始自动发现手机 CarWith...");
             uiHandler.removeCallbacks(reconnectTask);
-            uiHandler.postDelayed(reconnectTask, 800);
+            uiHandler.postDelayed(reconnectTask, 600);
         }
+    }
+
+    /**
+     * 局域网/热点自动发现 CarLife 手机 IP（适配任意手机随机热点网段或同一路由器局域网）
+     */
+    private void discoverAndConnect(final boolean autoConnect) {
+        if (discovering) return;
+        discovering = true;
+        final String curIp = ipInput.getText().toString().trim();
+        statusText.setText("正在扫描局域网/热点中的手机...");
+        appendLog("正在自动发现 CarWith 手机 (当前热点网关: " + NetworkHelper.getHotspotGatewayIp(this) + ")...");
+
+        NetworkHelper.discoverCarLifeHost(this, curIp, new NetworkHelper.DiscoverListener() {
+            @Override
+            public void onFound(final String ip, final String source) {
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        discovering = false;
+                        ipInput.setText(ip);
+                        appendLog("已自动发现手机 IP: " + ip + " (" + source + ")");
+                        if (autoConnect && !userManualDisconnect && !isFinishing() && !client.isRunning()) {
+                            startConnect();
+                        }
+                    }
+                });
+            }
+
+            @Override
+            public void onNotFound() {
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        discovering = false;
+                        String gw = NetworkHelper.getHotspotGatewayIp(MainActivity.this);
+                        if (gw != null && gw.length() > 0 && !"0.0.0.0".equals(gw)) {
+                            ipInput.setText(gw);
+                        }
+                        appendLog("暂未发现 CarWith 手机（请确认手机已开启热点并打开 CarWith）");
+                        statusText.setText("未发现手机，等待重试...");
+                        if (autoReconnect && !userManualDisconnect && !isFinishing() && !client.isRunning()) {
+                            uiHandler.removeCallbacks(reconnectTask);
+                            uiHandler.postDelayed(reconnectTask, 3000);
+                        }
+                    }
+                });
+            }
+        });
     }
 
     private void handleUsbIntent(Intent intent) {
@@ -220,9 +269,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
         findViewById(R.id.btn_auto_ip).setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                String gw = NetworkHelper.getHotspotGatewayIp(MainActivity.this);
-                ipInput.setText(gw);
-                appendLog("已自动获取热点网关 IP: " + gw);
+                uiHandler.removeCallbacks(reconnectTask);
+                userManualDisconnect = false;
+                discoverAndConnect(true);
             }
         });
 

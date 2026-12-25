@@ -128,6 +128,20 @@ public class UsbAoaManager {
             }
 
             @Override
+            public void onAdbNeedAoaWakeup(final UsbDevice device) {
+                new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        adbBridge.stop();
+                        try { Thread.sleep(200); } catch (InterruptedException ignored) {}
+                        if (device != null && !isAoaDevice(device)) {
+                            switchToAoaMode(device);
+                        }
+                    }
+                }, "CarLife-AOA-Wake").start();
+            }
+
+            @Override
             public void onAdbDisconnected() {
                 if (UsbAoaManager.this.listener != null) {
                     UsbAoaManager.this.listener.onUsbDisconnected();
@@ -202,24 +216,23 @@ public class UsbAoaManager {
             @Override
             public void run() {
                 if (isAoaDevice(device)) {
-                    // 手机已响应 Baidu CarLife AOA 配件模式，同时自带 ADB 接口 (PID=0x2D01/0x2D05) 时，
-                    // 优先直接用 ADB 6 通道透传（因为此时 com.miui.carlink/.castfwk.usb.AOAActivity 已被系统原生唤起并绑定好虚拟屏 + 7240 端口！）
+                    // 设备已处于 AOA 模式（如小米手机收到 Baidu CarLife AOA 唤起后自动进入配件模式，
+                    // PID=0x2D01/0x2D05 同时带 AOA + ADB 接口）：此时 CarWith 已自动开启 7240，直接走纯 USB ADB 6 通道最稳
                     if (UsbAdbBridge.findAdbInterface(device) != null) {
-                        log("检测到 AOA+ADB 复合模式 (CarWith 已原生唤起)，启动 ADB 6 通道透传...");
+                        log("小米手机已进入 CarLife AOA+ADB 配件模式，启动高速 USB ADB 6 通道...");
                         stopBridge();
                         adbBridge.start(usbManager, device);
                     } else {
                         openAoaSession(device);
                     }
+                } else if (UsbAdbBridge.findAdbInterface(device) != null) {
+                    // 普通模式手机插线：先尝试用纯 USB ADB 连接（若手机已开启 7240 或能拉起 CarWith 则无需重枚举）；
+                    // 同时小米 CarWith 有线模式默认依赖 Baidu CarLife AOA 握手才会自动弹出并监听 7240
+                    log("检测到普通模式手机 (ADB 可用)，启动纯 USB ADB 隧道并检测 CarWith...");
+                    stopBridge();
+                    adbBridge.start(usbManager, device);
                 } else {
-                    // 先发标准 Baidu CarLife AOA 握手指令，由系统原生唤起小米 CarWith (AOAActivity -> CarlifeConnectService + 7240)
-                    // 如果手机不支持 AOA，再降级回纯 USB ADB 模式
-                    boolean switched = switchToAoaMode(device);
-                    if (!switched && UsbAdbBridge.findAdbInterface(device) != null) {
-                        log("设备不支持 AOA 唤起，降级为纯 USB ADB 隧道模式...");
-                        stopBridge();
-                        adbBridge.start(usbManager, device);
-                    }
+                    switchToAoaMode(device);
                 }
             }
         }, "CarLife-USB-Init").start();

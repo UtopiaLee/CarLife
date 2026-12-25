@@ -70,6 +70,7 @@ public class UsbAdbBridge {
     public interface Listener {
         void onAdbLog(String msg);
         void onAdbBridgeReady(String localHost);
+        void onAdbNeedAoaWakeup(UsbDevice device);
         void onAdbDisconnected();
     }
 
@@ -230,7 +231,7 @@ public class UsbAdbBridge {
 
         try {
             byte[] banner = "host::\0".getBytes("UTF-8");
-            sendAdbPacket(A_CNXN, ADB_VERSION, 256 * 1024, banner);
+            sendAdbPacket(A_CNXN, ADB_VERSION, 4096, banner);
             log("已发送 ADB CNXN (len=" + banner.length + ")");
         } catch (Exception e) {
             log("发送 ADB CNXN 失败: " + e.getMessage());
@@ -274,38 +275,38 @@ public class UsbAdbBridge {
             startPortForwardServer(port);
         }
 
-        // 等待手机端 7240 端口真正进入 LISTEN 状态（最长等 15 秒，给用户在手机上点「百度 CarLife 连接」留出时间）
-        boolean portReady = false;
-        for (int i = 0; i < 15 && running; i++) {
-            String chk = runShellCommandForOutput("grep -q ':1C48 ' /proc/net/tcp /proc/net/tcp6 2>/dev/null && echo READY");
-            if (chk != null && chk.contains("READY")) {
-                portReady = true;
-                break;
-            }
-            if (i == 0) {
-                log("等待手机端 CarWith 启动 7240 服务（请在手机弹窗点「连接/允许」）...");
-            }
-            try { Thread.sleep(1000); } catch (InterruptedException ignored) {}
-        }
+        // 默认直接走纯 USB ADB 6 通道（绝不主动触发 AOA 重枚举断开 USB）
+        String chk = runShellCommandForOutput("grep -q ':1C48 ' /proc/net/tcp /proc/net/tcp6 2>/dev/null && echo READY");
+        boolean portReady = (chk != null && chk.contains("READY"));
 
         if (!running) return;
         log(portReady
-                ? "手机 CarWith 7240 服务已就绪！USB 有线 6 通道开始连接..."
-                : "USB 有线 6 通道已就绪 (127.0.0.1)，若未连上请在手机点开 CarWith 后点「连接 CarWith」");
+                ? "检测到手机 CarWith 7240 已就绪！USB 有线 6 通道开始投屏..."
+                : "USB ADB 6 通道隧道已就绪 (127.0.0.1)，直接发起投屏连接...");
         if (listener != null) {
             listener.onAdbBridgeReady("127.0.0.1");
         }
     }
 
     private void launchXiaomiCarWith() {
-        // 用 /proc/net/tcp6 检测 0x1C48 (7240)，兼容所有 Android 版本且不受 SELinux ss 限制
         String check = runShellCommandForOutput("grep -q ':1C48 ' /proc/net/tcp /proc/net/tcp6 2>/dev/null && echo READY");
-        if (check == null || !check.contains("READY")) {
-            log("检测到手机 CarWith 未开启，正在打开小米 CarWith CarLife 入口...");
-            runShellCommand("am start -n com.miui.carlink/com.carwith.launcher.settings.phone.carlife.CarlifeDialogActivity");
-        } else {
-            log("手机 CarWith 服务已在运行，直接建立 USB 有线隧道");
+        if (check != null && check.contains("READY")) {
+            log("手机 CarLife 服务已在运行，直接建立 USB ADB 隧道");
+            return;
         }
+        // 自动通过 ADB 拉起百度 CarLife / 小米 CarWith 服务端，让 7240 端口自动进入 LISTEN 状态
+        log("手机 7240 尚未监听，正在通过 ADB 自动启动百度 CarLife...");
+        runShellCommand("am start -n com.baidu.carlife/com.baidu.carlife.CarlifeActivity 2>/dev/null || "
+                + "am start -n com.baidu.carlife.xiaomi/com.baidu.carlife.CarlifeActivity 2>/dev/null");
+        for (int i = 0; i < 8 && running; i++) {
+            try { Thread.sleep(1000); } catch (InterruptedException ignored) {}
+            String c2 = runShellCommandForOutput("grep -q ':1C48 ' /proc/net/tcp /proc/net/tcp6 2>/dev/null && echo READY");
+            if (c2 != null && c2.contains("READY")) {
+                log("手机 CarLife 7240 端口已自动启动就绪！");
+                return;
+            }
+        }
+        log("保持纯 USB ADB 隧道（未检测到 7240，请确认手机已打开 CarWith/CarLife）");
     }
 
     private void runShellCommand(String cmd) {
@@ -441,7 +442,7 @@ public class UsbAdbBridge {
                 int rxSize = Math.max(512, epIn.getMaxPacketSize());
                 byte[] rxBuf = new byte[rxSize];
                 while (running && usbConn != null && epIn != null) {
-                    // 使用 60 秒长超时，避免短超时频繁取消 URB 导致 VirtualBox/车机 EHCI 丢掉 24 字节包头
+                    // 1. 先检查并重同步：收到非包头/残包时继续读，直到拿到合法的 24 字节 ADB 包头
                     int n = usbConn.bulkTransfer(epIn, rxBuf, rxSize, 60000);
                     if (n <= 0) continue; // timeout or idle
                     if (n < 24) {
@@ -486,7 +487,6 @@ public class UsbAdbBridge {
                             System.arraycopy(rest, 0, payload, already, remain);
                         }
                     }
-                    // 调试：记录非流数据的 ADB 控制包，以及是否有大视频帧进入
                     handleAdbPacket(cmd, arg0, arg1, payload);
                 }
             }
@@ -576,29 +576,24 @@ public class UsbAdbBridge {
     private int bulkReadExact(byte[] dst, int len, int timeoutMs) {
         int off = 0;
         long deadline = System.currentTimeMillis() + timeoutMs;
-        byte[] tmp = null;
+        // Android 4.2.2 usbdevfs + EHCI 按 512 字节（USB 2.0 硬件原生包长）逐包读满，既不会 EOVERFLOW 也不会超 URB 限制
+        int maxPkt = epIn != null ? Math.max(512, epIn.getMaxPacketSize()) : 512;
+        byte[] tmp = new byte[maxPkt];
         while (off < len && running && usbConn != null && epIn != null) {
             int remain = len - off;
-            int n;
-            if (off == 0) {
-                n = usbConn.bulkTransfer(epIn, dst, remain, 1000);
-            } else {
-                if (tmp == null || tmp.length < remain) tmp = new byte[remain];
-                n = usbConn.bulkTransfer(epIn, tmp, remain, 1000);
-                if (n > 0) System.arraycopy(tmp, 0, dst, off, n);
-            }
+            int n = usbConn.bulkTransfer(epIn, tmp, maxPkt, 5000);
             if (n > 0) {
-                off += n;
+                int copy = Math.min(n, remain);
+                System.arraycopy(tmp, 0, dst, off, copy);
+                off += copy;
             } else if (n < 0) {
-                if (off == 0 && System.currentTimeMillis() < deadline) {
-                    return 0; // idle read timeout
-                }
                 if (System.currentTimeMillis() >= deadline) {
-                    return off == 0 ? 0 : -1;
+                    return off > 0 ? off : -1;
                 }
+                try { Thread.sleep(5); } catch (InterruptedException ignored) {}
             }
         }
-        return off == len ? len : -1;
+        return off == len ? len : off;
     }
 
     private void sendAdbPacket(int cmd, int arg0, int arg1, byte[] payload) {
@@ -621,12 +616,16 @@ public class UsbAdbBridge {
 
         synchronized (usbTxLock) {
             if (!running || usbConn == null) return;
-            usbConn.bulkTransfer(epOut, headerBytes, headerBytes.length, 2000);
+            int hSent = usbConn.bulkTransfer(epOut, headerBytes, headerBytes.length, 2000);
+            if (hSent < 0) {
+                log("ADB 发送包头失败 (cmd=0x" + Integer.toHexString(cmd) + ", ret=" + hSent + ")");
+                return;
+            }
             if (payload != null && len > 0) {
                 int maxPkt = epOut.getMaxPacketSize();
                 int off = 0;
                 while (off < len && running) {
-                    int chunk = Math.min(16384, len - off);
+                    int chunk = Math.min(4096, len - off);
                     byte[] slice;
                     if (off == 0 && chunk == len) {
                         slice = payload;
@@ -635,7 +634,10 @@ public class UsbAdbBridge {
                         System.arraycopy(payload, off, slice, 0, chunk);
                     }
                     int sent = usbConn.bulkTransfer(epOut, slice, slice.length, 2000);
-                    if (sent <= 0) break;
+                    if (sent <= 0) {
+                        log("ADB 发送数据失败 (cmd=0x" + Integer.toHexString(cmd) + ", ret=" + sent + ", len=" + slice.length + ")");
+                        break;
+                    }
                     off += sent;
                 }
                 // USB Bulk ZLP: 当发送字节数是端点最大包长(如 64/512)的整数倍时，需补发 0 字节包结束事务
