@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Google AOA 配件模式设备 (0x18D1: 0x2D00 / 0x2D01 / 0x2D04 / 0x2D05) -->
+    <usb-device vendor-id="6353" product-id="11520" />
+    <usb-device vendor-id="6353" product-id="11521" />
+    <usb-device vendor-id="6353" product-id="11524" />
+    <usb-device vendor-id="6353" product-id="11525" />
+    <!-- 小米手机常规 USB VID (0x2717 = 10007) -->
+    <usb-device vendor-id="10007" />
+</resources>

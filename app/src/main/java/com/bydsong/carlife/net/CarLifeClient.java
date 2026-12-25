@@ -346,57 +346,79 @@ public class CarLifeClient {
             @Override
             public void run() {
                 boolean loggedFirstAudio = false;
-                int unknownCount = 0;
+                int debugPackets = 0;
                 try {
                     DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream(), 32768));
                     while (running && !socket.isClosed()) {
-                        CarLifeFrameIO.MediaPacket pkt = CarLifeFrameIO.readMediaPacket(in);
-                        int type = pkt.serviceType;
+                        int w0 = in.readInt();
+                        int w1 = in.readInt();
+                        int len;
+                        int type;
+
+                        if (isAudioServiceType(w1)) {
+                            // 8字节帧头: 兼容 [len:2][0:2][type:4] 与 [len:4][type:4]
+                            if ((w0 & 0xFFFF) == 0 && (w0 >>> 16) > 0) {
+                                len = w0 >>> 16;
+                            } else {
+                                len = w0;
+                            }
+                            type = w1;
+                        } else {
+                            // 12字节帧头: [len:4][timestamp:4][type:4]
+                            int w2 = in.readInt();
+                            len = w0;
+                            type = w2;
+                        }
+
+                        if (len < 0 || len > 4 * 1024 * 1024) {
+                            log(name + " 帧头异常: w0=" + String.format("0x%08X", w0)
+                                    + " w1=" + String.format("0x%08X", w1) + " len=" + len);
+                            break;
+                        }
+
+                        byte[] payload = new byte[len];
+                        if (len > 0) {
+                            in.readFully(payload);
+                        }
+
+                        if (debugPackets < 5) {
+                            debugPackets++;
+                            log(name + " 收到包: type=" + String.format("0x%08X", type) + " len=" + len);
+                        }
+
                         if (isMedia) {
                             if (type == CarLifeProtocol.MSG_MEDIA_INIT) {
-                                int[] p = CarLifeMessages.parseAudioInitParams(pkt.payload);
+                                int[] p = CarLifeMessages.parseAudioInitParams(payload);
                                 log("媒体音频初始化: " + p[0] + "Hz, " + p[1] + "ch, " + p[2] + "bit");
-                                if (!useBluetoothAudio) {
-                                    player.init(p[0], p[1], p[2]);
-                                }
+                                player.init(p[0], p[1], p[2]);
                             } else if (type == CarLifeProtocol.MSG_MEDIA_NORMAL_DATA) {
-                                if (!useBluetoothAudio && pkt.payload.length > 0) {
+                                if (payload.length > 0) {
                                     if (!loggedFirstAudio) {
                                         loggedFirstAudio = true;
-                                        log("已开始播放车机媒体音频 (" + pkt.payload.length + "B)");
+                                        log("已开始播放车机媒体音频 (" + payload.length + "B)");
                                     }
-                                    player.write(pkt.payload);
+                                    player.write(payload);
                                 }
                             } else if (type == CarLifeProtocol.MSG_MEDIA_PAUSE || type == CarLifeProtocol.MSG_MEDIA_STOP) {
                                 player.pause();
                             } else if (type == CarLifeProtocol.MSG_MEDIA_RESUME_PLAY) {
-                                if (!useBluetoothAudio) {
-                                    player.resume();
-                                }
-                            } else if (unknownCount < 5) {
-                                unknownCount++;
-                                log(name + " 未知包: " + String.format("0x%08X", type) + " len=" + pkt.payload.length);
+                                player.resume();
                             }
                         } else {
                             if (type == CarLifeProtocol.MSG_TTS_INIT) {
-                                int[] p = CarLifeMessages.parseAudioInitParams(pkt.payload);
+                                int[] p = CarLifeMessages.parseAudioInitParams(payload);
                                 log("导航语音初始化: " + p[0] + "Hz, " + p[1] + "ch, " + p[2] + "bit");
-                                if (!useBluetoothAudio) {
-                                    player.init(p[0], p[1], p[2]);
-                                }
+                                player.init(p[0], p[1], p[2]);
                             } else if (type == CarLifeProtocol.MSG_TTS_NORMAL_DATA) {
-                                if (!useBluetoothAudio && pkt.payload.length > 0) {
+                                if (payload.length > 0) {
                                     if (!loggedFirstAudio) {
                                         loggedFirstAudio = true;
-                                        log("已开始播放导航语音 (" + pkt.payload.length + "B)");
+                                        log("已开始播放导航语音 (" + payload.length + "B)");
                                     }
-                                    player.write(pkt.payload);
+                                    player.write(payload);
                                 }
                             } else if (type == CarLifeProtocol.MSG_TTS_STOP) {
                                 player.pause();
-                            } else if (unknownCount < 5) {
-                                unknownCount++;
-                                log(name + " 未知包: " + String.format("0x%08X", type) + " len=" + pkt.payload.length);
                             }
                         }
                     }
@@ -409,6 +431,11 @@ public class CarLifeClient {
                 }
             }
         }, "CarLife-" + name).start();
+    }
+
+    private boolean isAudioServiceType(int val) {
+        return (val >= 0x00030001 && val <= 0x00030010)
+                || (val >= 0x00040001 && val <= 0x00040010);
     }
 
     private void closeQuietly(Socket s) {

@@ -2,7 +2,10 @@ package com.bydsong.carlife;
 
 import android.app.Activity;
 import android.bluetooth.BluetoothAdapter;
+import android.content.Intent;
 import android.content.SharedPreferences;
+import android.hardware.usb.UsbDevice;
+import android.hardware.usb.UsbManager;
 import android.os.Bundle;
 import android.os.Handler;
 import android.util.DisplayMetrics;
@@ -21,6 +24,7 @@ import android.widget.TextView;
 import com.bydsong.carlife.net.CarLifeClient;
 import com.bydsong.carlife.net.NetworkHelper;
 import com.bydsong.carlife.protocol.CarLifeProtocol;
+import com.bydsong.carlife.usb.UsbAoaManager;
 
 import java.text.SimpleDateFormat;
 import java.util.Date;
@@ -30,7 +34,7 @@ import java.util.Locale;
  * 比亚迪宋 2016（Android 4.2.2）极简 CarLife 车机端主界面
  * 优化版：全屏无遮挡投屏 + 右上角迷你悬浮设置钮 + 屏幕自适应分辨率 + 自动重连 + 多点触控/滑动节流
  */
-public class MainActivity extends Activity implements SurfaceHolder.Callback, CarLifeClient.Listener {
+public class MainActivity extends Activity implements SurfaceHolder.Callback, CarLifeClient.Listener, UsbAoaManager.Listener {
 
     private static final String PREF_NAME = "byd_carlife_prefs";
     private static final String KEY_LAST_IP = "last_ip";
@@ -62,6 +66,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
     private Button floatMenuBtn;
 
     private CarLifeClient client;
+    private UsbAoaManager usbAoaManager;
     private final Handler uiHandler = new Handler();
     private int resIndex = 0; // 默认自适应屏幕分辨率
     private int fpsIndex = 1; // 默认 25fps（兼顾 4.2.2 老车机流畅度与发热）
@@ -121,6 +126,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
         updateOptionButtons();
 
         client = new CarLifeClient(this);
+        usbAoaManager = new UsbAoaManager(this, this);
+        usbAoaManager.register();
         surfaceView.getHolder().addCallback(this);
         setupTouchForwarding();
         setupButtons();
@@ -129,9 +136,28 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
         appendLog("BYD CarLife 已启动 (Android " + android.os.Build.VERSION.RELEASE
                 + ", 屏幕 " + autoRes[0] + "x" + autoRes[1] + ")");
 
+        handleUsbIntent(getIntent());
+
         // 如果有历史 IP 且开启自动重连，启动后 1 秒自动尝试直连，上车即用
         if (autoReconnect && savedIp != null && savedIp.trim().length() > 0) {
             uiHandler.postDelayed(reconnectTask, 1000);
+        }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleUsbIntent(intent);
+    }
+
+    private void handleUsbIntent(Intent intent) {
+        if (intent != null && UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(intent.getAction())) {
+            UsbDevice dev = (UsbDevice) intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
+            if (dev != null && usbAoaManager != null) {
+                appendLog("USB 插入自动触发连接...");
+                usbAoaManager.probeDevice(dev);
+            }
         }
     }
 
@@ -146,6 +172,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
                 } else {
                     userManualDisconnect = false;
                     startConnect();
+                }
+            }
+        });
+
+        findViewById(R.id.btn_usb_connect).setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                uiHandler.removeCallbacks(reconnectTask);
+                userManualDisconnect = false;
+                if (usbAoaManager != null) {
+                    usbAoaManager.scanConnectedDevices();
                 }
             }
         });
@@ -187,7 +224,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
                         .edit().putBoolean(KEY_BT_AUDIO, useBluetoothAudio).commit();
                 client.setUseBluetoothAudio(useBluetoothAudio);
                 updateOptionButtons();
-                appendLog("声音输出切换为: " + (useBluetoothAudio ? "蓝牙音频 (重连生效)" : "车机直出 (重连生效)"));
+                appendLog("声音输出切换为: " + (useBluetoothAudio ? "蓝牙音频，正在自动重连..." : "车机直出，正在自动重连..."));
+                if (client.isRunning()) {
+                    userManualDisconnect = false;
+                    startConnect();
+                }
             }
         });
 
@@ -423,9 +464,46 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
     }
 
     @Override
+    public void onUsbLog(String msg) {
+        appendLog(msg);
+    }
+
+    @Override
+    public void onUsbAoaReady(final String localHost) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                ipInput.setText(localHost);
+                userManualDisconnect = false;
+                uiHandler.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        startConnect();
+                    }
+                }, 400);
+            }
+        });
+    }
+
+    @Override
+    public void onUsbDisconnected() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (client != null && client.isRunning()) {
+                    client.disconnect();
+                }
+            }
+        });
+    }
+
+    @Override
     protected void onDestroy() {
         super.onDestroy();
         uiHandler.removeCallbacks(reconnectTask);
+        if (usbAoaManager != null) {
+            usbAoaManager.unregister();
+        }
         if (client != null) {
             client.disconnect();
         }

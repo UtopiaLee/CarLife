@@ -95,7 +95,8 @@ public final class CarLifeMessages {
 
     /**
      * CarlifeFeatureConfigList (HU_FEATURE_CONFIG_REQUEST)
-     * audioMode: 0 = CarLife 独立通道直出(车机/模拟器发声), 1 = 走原车蓝牙音频
+     * 仅在蓝牙模式发送 AUDIO_TRANSMISSION_MODE=1；车机直出模式使用标准独立音轨模式 (2)
+     * 0 = 独立通道(旧版), 1 = 蓝牙通道, 2 = 独立通道(新版 CarLife+)
      */
     public static byte[] buildFeatureConfigRequest(boolean useBluetoothAudio) {
         byte[] itemFocusUi = new ProtoBufLite.Writer()
@@ -104,7 +105,7 @@ public final class CarLifeMessages {
                 .toByteArray();
         byte[] itemAudioMode = new ProtoBufLite.Writer()
                 .writeString(1, "AUDIO_TRANSMISSION_MODE")
-                .writeInt32(2, useBluetoothAudio ? 1 : 0)
+                .writeInt32(2, useBluetoothAudio ? 1 : 2)
                 .toByteArray();
         byte[] itemBluetoothInternalUi = new ProtoBufLite.Writer()
                 .writeString(1, "BLUETOOTH_INTERNAL_UI")
