@@ -94,9 +94,11 @@ public final class CarLifeMessages {
     }
 
     /**
-     * CarlifeFeatureConfigList (HU_FEATURE_CONFIG_REQUEST)
-     * 仅在蓝牙模式发送 AUDIO_TRANSMISSION_MODE=1；车机直出模式使用标准独立音轨模式 (2)
-     * 0 = 独立通道(旧版), 1 = 蓝牙通道, 2 = 独立通道(新版 CarLife+)
+     * CarlifeFeatureConfigList (HU_FEATURE_CONFIG_RESPONSE 0x00018023)
+     * 百度 CarLife / 小米 CarWith 规范：
+     *   AUDIO_TRANSMISSION_MODE:
+     *     0 = 独立音频通道 (9240/9241 TCP PCM，所有 CarLife 车机通用标准值)
+     *     1 = 蓝牙音频通道 (A2DP)
      */
     public static byte[] buildFeatureConfigRequest(boolean useBluetoothAudio) {
         byte[] itemFocusUi = new ProtoBufLite.Writer()
@@ -105,18 +107,52 @@ public final class CarLifeMessages {
                 .toByteArray();
         byte[] itemAudioMode = new ProtoBufLite.Writer()
                 .writeString(1, "AUDIO_TRANSMISSION_MODE")
-                .writeInt32(2, useBluetoothAudio ? 1 : 2)
+                .writeInt32(2, useBluetoothAudio ? 1 : 0)
                 .toByteArray();
         byte[] itemBluetoothInternalUi = new ProtoBufLite.Writer()
                 .writeString(1, "BLUETOOTH_INTERNAL_UI")
-                .writeInt32(2, 1)
+                .writeInt32(2, useBluetoothAudio ? 1 : 0)
+                .toByteArray();
+        byte[] itemVoiceMic = new ProtoBufLite.Writer()
+                .writeString(1, "VOICE_MIC")
+                .writeInt32(2, 2)
+                .toByteArray();
+        byte[] itemVoiceWakeup = new ProtoBufLite.Writer()
+                .writeString(1, "VOICE_WAKEUP")
+                .writeInt32(2, 0)
                 .toByteArray();
 
         return new ProtoBufLite.Writer()
-                .writeInt32(1, 3)
+                .writeInt32(1, 5)
                 .writeBytes(2, itemFocusUi)
                 .writeBytes(2, itemAudioMode)
                 .writeBytes(2, itemBluetoothInternalUi)
+                .writeBytes(2, itemVoiceMic)
+                .writeBytes(2, itemVoiceWakeup)
+                .toByteArray();
+    }
+
+    /**
+     * CarlifeBTHfpStatusResponse:
+     *   required int32 status = 1; // 0=未连接, 1=已连接
+     *   required int32 type = 2;   // 1=HFP
+     */
+    public static byte[] buildBtHfpStatus(int status) {
+        return new ProtoBufLite.Writer()
+                .writeInt32(1, status)
+                .writeInt32(2, 1)
+                .toByteArray();
+    }
+
+    /**
+     * CarlifeModuleStatus:
+     *   required int32 moduleID = 1;
+     *   required int32 statusID = 2;
+     */
+    public static byte[] buildModuleStatus(int moduleId, int statusId) {
+        return new ProtoBufLite.Writer()
+                .writeInt32(1, moduleId)
+                .writeInt32(2, statusId)
                 .toByteArray();
     }
 

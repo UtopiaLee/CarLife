@@ -70,7 +70,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
     private final Handler uiHandler = new Handler();
     private int resIndex = 0; // 默认自适应屏幕分辨率
     private int fpsIndex = 1; // 默认 25fps（兼顾 4.2.2 老车机流畅度与发热）
-    private boolean useBluetoothAudio = true; // 默认蓝牙出声（适配小米 CarWith 无线模式）
+    private boolean useBluetoothAudio = false; // 默认车机直出（9240/9241 PCM 音频流）
     private boolean autoReconnect = true;
     private boolean userManualDisconnect = false;
     private boolean surfaceReady = false;
@@ -115,9 +115,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
         floatMenuBtn = (Button) findViewById(R.id.btn_float_menu);
 
         SharedPreferences sp = getSharedPreferences(PREF_NAME, MODE_PRIVATE);
-        resIndex = sp.getInt(KEY_RES_INDEX, 0) % RESOLUTIONS.length;
+        resIndex = sp.getInt(KEY_RES_INDEX, 2) % RESOLUTIONS.length; // 默认 1024x600 / 标准比例，避免 800x544 导致部分手机编码器异常
         fpsIndex = sp.getInt(KEY_FPS_INDEX, 1) % FPS_OPTIONS.length;
-        useBluetoothAudio = sp.getBoolean(KEY_BT_AUDIO, true);
+        useBluetoothAudio = sp.getBoolean(KEY_BT_AUDIO, false);
         autoReconnect = sp.getBoolean(KEY_AUTO_RECONNECT, true);
 
         String defaultIp = NetworkHelper.getHotspotGatewayIp(this);
@@ -473,12 +473,18 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                uiHandler.removeCallbacks(reconnectTask);
                 ipInput.setText(localHost);
                 userManualDisconnect = false;
+                if (client != null && client.isRunning()) {
+                    return;
+                }
                 uiHandler.postDelayed(new Runnable() {
                     @Override
                     public void run() {
-                        startConnect();
+                        if (client != null && !client.isRunning()) {
+                            startConnect();
+                        }
                     }
                 }, 400);
             }

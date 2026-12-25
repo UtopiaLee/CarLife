@@ -155,28 +155,30 @@ public class CarLifeClient {
             audioVrSocket = tryConnectOptional(hostIp, CarLifeProtocol.PORT_AUDIO_VR);
             startAudioReceiveThread(audioMediaSocket, mediaAudioPlayer, true, "AudioMedia");
             startAudioReceiveThread(audioTtsSocket, ttsAudioPlayer, false, "AudioTTS");
+            startAudioReceiveThread(audioVrSocket, ttsAudioPlayer, false, "AudioVR9242");
+
+            // 3.1 向 9240/9241/9242 检查端口保活（部分版本需车机连接后持续等待）
+            log("音频通道全部启动监听: 9240=" + (audioMediaSocket != null)
+                    + " 9241=" + (audioTtsSocket != null)
+                    + " 9242=" + (audioVrSocket != null));
 
             // 4. 启动视频接收线程
             startVideoReceiveThread(videoSocket);
 
             // 5. 发送握手序列
+            // 严格按标准 CarLife 握手顺序：先发 PROTOCOL_VERSION + HU_INFO + FEATURE_CONFIG，
+            // 等收到手机 PROTOCOL_VERSION_MATCH_STATUS (MATCH) 后再发 VIDEO_ENCODER_INIT，
+            // 避免手机在未完成协议匹配/虚拟屏初始化前提前收到 VIDEO_ENCODER_INIT 导致 bindEncodeSurface 死锁！
             notifyState(true, "已连接，正在握手...");
             sendCmd(CarLifeProtocol.MSG_CMD_HU_PROTOCOL_VERSION,
                     CarLifeMessages.buildProtocolVersion(
                             CarLifeProtocol.PROTOCOL_MAJOR_VERSION,
                             CarLifeProtocol.PROTOCOL_MINOR_VERSION));
-            log("已发送 HU_PROTOCOL_VERSION (2.0)");
-
             sendCmd(CarLifeProtocol.MSG_CMD_HU_INFO, CarLifeMessages.buildHuInfo(btAddress));
-            log("已发送 HU_INFO (BYD Song 2016)");
-
-            sendCmd(CarLifeProtocol.MSG_CMD_HU_FEATURE_CONFIG_REQUEST,
+            sendCmd(CarLifeProtocol.MSG_CMD_HU_FEATURE_CONFIG_RESPONSE,
                     CarLifeMessages.buildFeatureConfigRequest(useBluetoothAudio));
-            log("已发送 FEATURE_CONFIG (" + (useBluetoothAudio ? "蓝牙音频模式" : "车机直出音频模式") + ")");
-
-            sendCmd(CarLifeProtocol.MSG_CMD_VIDEO_ENCODER_INIT,
-                    CarLifeMessages.buildVideoEncoderInit(requestWidth, requestHeight, requestFps));
-            log("已请求视频编码器: " + requestWidth + "x" + requestHeight + " @" + requestFps + "fps");
+            log("已发送握手: PROTOCOL_VERSION + HU_INFO + FEATURE_CONFIG(0x00018052, "
+                    + (useBluetoothAudio ? "蓝牙=1" : "车机直出=0") + ")");
 
             // 6. 控制通道主循环
             while (running && !cmdSocket.isClosed()) {
@@ -201,12 +203,11 @@ public class CarLifeClient {
             case CarLifeProtocol.MSG_CMD_PROTOCOL_VERSION_MATCH_STATUS: {
                 int status = CarLifeMessages.parseProtocolMatchStatus(pkt.payload);
                 log("协议匹配结果: " + (status == 1 ? "MATCH" : "CODE=" + status));
-                break;
-            }
-            case CarLifeProtocol.MSG_CMD_MD_INFO: {
-                String md = CarLifeMessages.parseMdInfoSummary(pkt.payload);
-                log("已识别手机: " + md);
-                notifyState(true, "已连接: " + md);
+                if (status == 1) {
+                    sendCmd(CarLifeProtocol.MSG_CMD_VIDEO_ENCODER_INIT,
+                            CarLifeMessages.buildVideoEncoderInit(requestWidth, requestHeight, requestFps));
+                    log("协议匹配完成，已请求视频编码器: " + requestWidth + "x" + requestHeight + " @" + requestFps + "fps");
+                }
                 break;
             }
             case CarLifeProtocol.MSG_CMD_VIDEO_ENCODER_INIT_DONE: {
@@ -227,6 +228,30 @@ public class CarLifeClient {
                 sendCmd(CarLifeProtocol.MSG_CMD_LAUNCH_MODE_NORMAL, null);
                 log("已发送 VIDEO_ENCODER_START & FOREGROUND");
                 notifyState(true, "投屏中 (" + negotiatedWidth + "x" + negotiatedHeight + ")");
+                break;
+            }
+            case CarLifeProtocol.MSG_CMD_MD_INFO: {
+                String md = CarLifeMessages.parseMdInfoSummary(pkt.payload);
+                log("已识别手机: " + md);
+                notifyState(true, "已连接: " + md);
+                break;
+            }
+            case CarLifeProtocol.MSG_CMD_MD_FEATURE_CONFIG_REQUEST: {
+                // 标准 CarLife 协议：手机发 0x00010051 (MD_FEATURE_CONFIG_REQUEST)，
+                // 车机必须回复 0x00018052 (HU_FEATURE_CONFIG_RESPONSE)！
+                sendCmd(CarLifeProtocol.MSG_CMD_HU_FEATURE_CONFIG_RESPONSE,
+                        CarLifeMessages.buildFeatureConfigRequest(useBluetoothAudio));
+                // 通知手机端：蓝牙未连接（强制走 CarLife 独立音频通道，避免 CarWith 把音频路由到空气蓝牙）
+                if (!useBluetoothAudio) {
+                    sendCmd(CarLifeProtocol.MSG_CMD_BT_HFP_STATUS_RESPONSE,
+                            CarLifeMessages.buildBtHfpStatus(0));
+                }
+                log("收到手机 FEATURE_CONFIG_REQUEST (0x00010051)，已回复 0x00018052 "
+                        + (useBluetoothAudio ? "蓝牙模式=1" : "车机独立音频模式=0 + BT未连接"));
+                break;
+            }
+            case CarLifeProtocol.MSG_CMD_MODULE_STATUS: {
+                log("收到 MODULE_STATUS (len=" + pkt.payload.length + "): " + toHex(pkt.payload, 32));
                 break;
             }
             case CarLifeProtocol.MSG_CMD_CONNECT_EXCEPTION:
@@ -346,7 +371,6 @@ public class CarLifeClient {
             @Override
             public void run() {
                 boolean loggedFirstAudio = false;
-                int debugPackets = 0;
                 try {
                     DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream(), 32768));
                     while (running && !socket.isClosed()) {
@@ -371,8 +395,7 @@ public class CarLifeClient {
                         }
 
                         if (len < 0 || len > 4 * 1024 * 1024) {
-                            log(name + " 帧头异常: w0=" + String.format("0x%08X", w0)
-                                    + " w1=" + String.format("0x%08X", w1) + " len=" + len);
+                            log(name + " 帧头异常: len=" + len);
                             break;
                         }
 
@@ -381,21 +404,17 @@ public class CarLifeClient {
                             in.readFully(payload);
                         }
 
-                        if (debugPackets < 5) {
-                            debugPackets++;
-                            log(name + " 收到包: type=" + String.format("0x%08X", type) + " len=" + len);
-                        }
-
                         if (isMedia) {
                             if (type == CarLifeProtocol.MSG_MEDIA_INIT) {
                                 int[] p = CarLifeMessages.parseAudioInitParams(payload);
                                 log("媒体音频初始化: " + p[0] + "Hz, " + p[1] + "ch, " + p[2] + "bit");
                                 player.init(p[0], p[1], p[2]);
-                            } else if (type == CarLifeProtocol.MSG_MEDIA_NORMAL_DATA) {
+                            } else if (type == CarLifeProtocol.MSG_MEDIA_DATA
+                                    || type == CarLifeProtocol.MSG_MEDIA_NORMAL_DATA) {
                                 if (payload.length > 0) {
                                     if (!loggedFirstAudio) {
                                         loggedFirstAudio = true;
-                                        log("已开始播放车机媒体音频 (" + payload.length + "B)");
+                                        log("已开始播放车机媒体音频 (" + payload.length + "B/帧)");
                                     }
                                     player.write(payload);
                                 }
@@ -409,11 +428,12 @@ public class CarLifeClient {
                                 int[] p = CarLifeMessages.parseAudioInitParams(payload);
                                 log("导航语音初始化: " + p[0] + "Hz, " + p[1] + "ch, " + p[2] + "bit");
                                 player.init(p[0], p[1], p[2]);
-                            } else if (type == CarLifeProtocol.MSG_TTS_NORMAL_DATA) {
+                            } else if (type == CarLifeProtocol.MSG_TTS_DATA
+                                    || type == CarLifeProtocol.MSG_TTS_NORMAL_DATA) {
                                 if (payload.length > 0) {
                                     if (!loggedFirstAudio) {
                                         loggedFirstAudio = true;
-                                        log("已开始播放导航语音 (" + payload.length + "B)");
+                                        log("已开始播放导航语音 (" + payload.length + "B/帧)");
                                     }
                                     player.write(payload);
                                 }
@@ -436,6 +456,16 @@ public class CarLifeClient {
     private boolean isAudioServiceType(int val) {
         return (val >= 0x00030001 && val <= 0x00030010)
                 || (val >= 0x00040001 && val <= 0x00040010);
+    }
+
+    private String toHex(byte[] data, int maxLen) {
+        if (data == null || data.length == 0) return "";
+        int n = Math.min(data.length, maxLen);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < n; i++) {
+            sb.append(String.format("%02X ", data[i] & 0xFF));
+        }
+        return sb.toString().trim();
     }
 
     private void closeQuietly(Socket s) {

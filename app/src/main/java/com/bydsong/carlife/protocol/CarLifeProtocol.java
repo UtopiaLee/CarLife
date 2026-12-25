@@ -49,14 +49,16 @@ public final class CarLifeProtocol {
     public static final int MSG_CMD_MIC_RECORD_END = 0x0001001B;
     public static final int MSG_CMD_MIC_RECORD_RECOG_START = 0x0001001C;
     public static final int MSG_CMD_GO_TO_BACKGROUND = 0x00018020;
+    public static final int MSG_CMD_MD_FEATURE_CONFIG_REQUEST = 0x00010051;
+    public static final int MSG_CMD_HU_FEATURE_CONFIG_RESPONSE = 0x00018052;
     public static final int MSG_CMD_SCREEN_ON = 0x00010023;
     public static final int MSG_CMD_SCREEN_OFF = 0x00010024;
     public static final int MSG_CMD_SCREEN_USERPRESENT = 0x00010025;
+    public static final int MSG_CMD_MODULE_CONTROL = 0x00018025;
+    public static final int MSG_CMD_MODULE_STATUS = 0x00010026;
     public static final int MSG_CMD_FOREGROUND = 0x00018026;
     public static final int MSG_CMD_BACKGROUND = 0x00018027;
     public static final int MSG_CMD_STATISTIC_INFO = 0x00018028;
-    public static final int MSG_CMD_MODULE_CONTROL = 0x00018029;
-    public static final int MSG_CMD_MODULE_STATUS = 0x00010030;
     public static final int MSG_CMD_HU_FEATURE_CONFIG_REQUEST = 0x00018036;
     public static final int MSG_CMD_MD_FEATURE_CONFIG_RESPONSE = 0x00010037;
     public static final int MSG_CMD_VIDEO_ENCODER_JPEG = 0x00018038;
@@ -85,12 +87,15 @@ public final class CarLifeProtocol {
     public static final int MSG_MEDIA_STOP = 0x00030002;
     public static final int MSG_MEDIA_PAUSE = 0x00030003;
     public static final int MSG_MEDIA_RESUME_PLAY = 0x00030004;
-    public static final int MSG_MEDIA_NORMAL_DATA = 0x00030005;
+    public static final int MSG_MEDIA_SEEK_TO = 0x00030005;
+    public static final int MSG_MEDIA_DATA = 0x00030006;
+    public static final int MSG_MEDIA_NORMAL_DATA = 0x00030005; // 兼容旧版
 
     // ===== TTS / 导航播报 Audio Channel (9241) 消息类型 =====
     public static final int MSG_TTS_INIT = 0x00040001;
     public static final int MSG_TTS_STOP = 0x00040002;
-    public static final int MSG_TTS_NORMAL_DATA = 0x00040004;
+    public static final int MSG_TTS_DATA = 0x00040003;
+    public static final int MSG_TTS_NORMAL_DATA = 0x00040004; // 兼容旧版
 
     // ===== Touch Channel (9340) 消息类型 =====
     public static final int MSG_TOUCH_ACTION = 0x00068001;

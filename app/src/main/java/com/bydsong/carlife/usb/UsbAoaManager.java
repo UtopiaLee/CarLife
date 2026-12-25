@@ -66,6 +66,7 @@ public class UsbAoaManager {
     private final Context context;
     private final UsbManager usbManager;
     private final Listener listener;
+    private final UsbAdbBridge adbBridge;
 
     private volatile boolean running = false;
     private UsbDeviceConnection usbConnection;
@@ -98,9 +99,10 @@ public class UsbAoaManager {
                 }
             } else if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(action)) {
                 UsbDevice device = (UsbDevice) intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
-                if (device != null && isAoaDevice(device)) {
-                    log("USB AOA 设备已拔出");
+                if (device != null && (isAoaDevice(device) || UsbAdbBridge.findAdbInterface(device) != null)) {
+                    log("USB 手机已拔出");
                     stopBridge();
+                    adbBridge.stop();
                     if (listener != null) {
                         listener.onUsbDisconnected();
                     }
@@ -112,6 +114,26 @@ public class UsbAoaManager {
     public UsbAoaManager(Context context, Listener listener) {
         this.context = context.getApplicationContext();
         this.usbManager = (UsbManager) this.context.getSystemService(Context.USB_SERVICE);
+        this.adbBridge = new UsbAdbBridge(this.context, new UsbAdbBridge.Listener() {
+            @Override
+            public void onAdbLog(String msg) {
+                log(msg);
+            }
+
+            @Override
+            public void onAdbBridgeReady(String localHost) {
+                if (UsbAoaManager.this.listener != null) {
+                    UsbAoaManager.this.listener.onUsbAoaReady(localHost);
+                }
+            }
+
+            @Override
+            public void onAdbDisconnected() {
+                if (UsbAoaManager.this.listener != null) {
+                    UsbAoaManager.this.listener.onUsbDisconnected();
+                }
+            }
+        });
         this.listener = listener;
     }
 
@@ -128,6 +150,7 @@ public class UsbAoaManager {
             context.unregisterReceiver(usbReceiver);
         } catch (Throwable ignored) {
         }
+        adbBridge.stop();
         stopBridge();
     }
 
@@ -179,9 +202,24 @@ public class UsbAoaManager {
             @Override
             public void run() {
                 if (isAoaDevice(device)) {
-                    openAoaSession(device);
+                    // 手机已响应 Baidu CarLife AOA 配件模式，同时自带 ADB 接口 (PID=0x2D01/0x2D05) 时，
+                    // 优先直接用 ADB 6 通道透传（因为此时 com.miui.carlink/.castfwk.usb.AOAActivity 已被系统原生唤起并绑定好虚拟屏 + 7240 端口！）
+                    if (UsbAdbBridge.findAdbInterface(device) != null) {
+                        log("检测到 AOA+ADB 复合模式 (CarWith 已原生唤起)，启动 ADB 6 通道透传...");
+                        stopBridge();
+                        adbBridge.start(usbManager, device);
+                    } else {
+                        openAoaSession(device);
+                    }
                 } else {
-                    switchToAoaMode(device);
+                    // 先发标准 Baidu CarLife AOA 握手指令，由系统原生唤起小米 CarWith (AOAActivity -> CarlifeConnectService + 7240)
+                    // 如果手机不支持 AOA，再降级回纯 USB ADB 模式
+                    boolean switched = switchToAoaMode(device);
+                    if (!switched && UsbAdbBridge.findAdbInterface(device) != null) {
+                        log("设备不支持 AOA 唤起，降级为纯 USB ADB 隧道模式...");
+                        stopBridge();
+                        adbBridge.start(usbManager, device);
+                    }
                 }
             }
         }, "CarLife-USB-Init").start();
@@ -190,34 +228,36 @@ public class UsbAoaManager {
     /**
      * 向普通模式手机发送 Baidu CarLife AOA 切换指令，触发小米 CarWith 自动弹出
      */
-    private void switchToAoaMode(UsbDevice device) {
+    private boolean switchToAoaMode(UsbDevice device) {
         UsbDeviceConnection conn = usbManager.openDevice(device);
         if (conn == null) {
             log("打开 USB 设备失败: " + formatDevice(device));
-            return;
+            return false;
         }
         try {
             byte[] buf = new byte[2];
             int ret = conn.controlTransfer(0xC0, AOA_GET_PROTOCOL, 0, 0, buf, 2, 1000);
             if (ret < 2) {
                 log("设备不支持 AOA 协议 (ret=" + ret + "): " + formatDevice(device));
-                return;
+                return false;
             }
             int aoaVersion = (buf[0] & 0xFF) | ((buf[1] & 0xFF) << 8);
-            log("检测到手机支持 AOA v" + aoaVersion + "，正在发送 Baidu CarLife 握手...");
+            log("检测到手机支持 AOA v" + aoaVersion + "，正在发送 Baidu CarLife AOA 唤起指令...");
 
             sendAoaString(conn, 0, "Baidu");
             sendAoaString(conn, 1, "CarLife");
             sendAoaString(conn, 2, "Baidu CarLife");
-            sendAoaString(conn, 3, "1.0");
+            sendAoaString(conn, 3, "1.0.0");
             sendAoaString(conn, 4, "http://carlife.baidu.com/");
             sendAoaString(conn, 5, "0000000012345678");
 
             int startRet = conn.controlTransfer(0x40, AOA_START_ACCESSORY, 0, 0, null, 0, 1000);
             if (startRet >= 0) {
-                log("已发送 AOA 启动指令，等待小米 14 Pro 弹出 CarWith 并重连...");
+                log("已发送 AOA 唤起指令，等待小米手机重枚举进入 CarWith 配件模式...");
+                return true;
             } else {
-                log("发送 AOA 启动指令失败 (ret=" + startRet + ")");
+                log("发送 AOA 唤起指令失败 (ret=" + startRet + ")");
+                return false;
             }
         } finally {
             conn.close();
