@@ -65,7 +65,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
     private final Handler uiHandler = new Handler();
     private int resIndex = 0; // 默认自适应屏幕分辨率
     private int fpsIndex = 1; // 默认 25fps（兼顾 4.2.2 老车机流畅度与发热）
-    private boolean useBluetoothAudio = false; // 默认车机直出（9240/9241 播放），可切换为蓝牙出声
+    private boolean useBluetoothAudio = true; // 默认蓝牙出声（适配小米 CarWith 无线模式）
     private boolean autoReconnect = true;
     private boolean userManualDisconnect = false;
     private boolean surfaceReady = false;
@@ -112,7 +112,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
         SharedPreferences sp = getSharedPreferences(PREF_NAME, MODE_PRIVATE);
         resIndex = sp.getInt(KEY_RES_INDEX, 0) % RESOLUTIONS.length;
         fpsIndex = sp.getInt(KEY_FPS_INDEX, 1) % FPS_OPTIONS.length;
-        useBluetoothAudio = sp.getBoolean(KEY_BT_AUDIO, false);
+        useBluetoothAudio = sp.getBoolean(KEY_BT_AUDIO, true);
         autoReconnect = sp.getBoolean(KEY_AUTO_RECONNECT, true);
 
         String defaultIp = NetworkHelper.getHotspotGatewayIp(this);
@@ -173,7 +173,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
             @Override
             public void onClick(View v) {
                 fpsIndex = (fpsIndex + 1) % FPS_OPTIONS.length;
-           
+                getSharedPreferences(PREF_NAME, MODE_PRIVATE)
+                        .edit().putInt(KEY_FPS_INDEX, fpsIndex).commit();
+                updateOptionButtons();
+            }
+        });
 
         audioModeBtn.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -184,10 +188,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
                 client.setUseBluetoothAudio(useBluetoothAudio);
                 updateOptionButtons();
                 appendLog("声音输出切换为: " + (useBluetoothAudio ? "蓝牙音频 (重连生效)" : "车机直出 (重连生效)"));
-            }
-        });     getSharedPreferences(PREF_NAME, MODE_PRIVATE)
-                        .edit().putInt(KEY_FPS_INDEX, fpsIndex).commit();
-                updateOptionButtons();
             }
         });
 

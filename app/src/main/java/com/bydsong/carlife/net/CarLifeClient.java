@@ -44,7 +44,7 @@ public class CarLifeClient {
 
     private volatile boolean running = false;
     private volatile boolean videoRunning = false;
-    private volatile boolean useBluetoothAudio = false; // false=车机/模拟器直接播放音频流, true=走原车蓝牙
+    private volatile boolean useBluetoothAudio = true; // true=走原车蓝牙, false=车机直接播放9240/9241音频流
 
     private Socket cmdSocket;
     private Socket videoSocket;
