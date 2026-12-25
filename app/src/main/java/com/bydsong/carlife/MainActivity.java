@@ -122,6 +122,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
 
         String defaultIp = NetworkHelper.getHotspotGatewayIp(this);
         String savedIp = sp.getString(KEY_LAST_IP, defaultIp);
+        if ("127.0.0.1".equals(savedIp) || savedIp == null || savedIp.trim().length() == 0) {
+            savedIp = defaultIp;
+        }
         ipInput.setText(savedIp);
         updateOptionButtons();
 
@@ -149,6 +152,33 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
         super.onNewIntent(intent);
         setIntent(intent);
         handleUsbIntent(intent);
+        if (intent != null && intent.getBooleanExtra("from_wifi_connected", false)) {
+            onWifiConnectedRefreshAndConnect();
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // 从车机桌面切回前台时，若仍在投屏连接中，确保 Surface 重新绑定并请求手机重发关键帧
+        if (client != null && client.isRunning() && surfaceReady && surfaceView != null) {
+            client.setSurface(surfaceView.getHolder().getSurface());
+        }
+    }
+
+    private void onWifiConnectedRefreshAndConnect() {
+        String gw = NetworkHelper.getHotspotGatewayIp(this);
+        if (gw != null && gw.length() > 0 && !"0.0.0.0".equals(gw)) {
+            String cur = ipInput.getText().toString().trim();
+            if (cur.length() == 0 || "127.0.0.1".equals(cur) || cur.startsWith("192.168.")) {
+                ipInput.setText(gw);
+            }
+        }
+        if (autoReconnect && !userManualDisconnect && client != null && !client.isRunning()) {
+            appendLog("检测到车机连上 Wi-Fi 热点 (" + gw + ")，自动连接 CarWith...");
+            uiHandler.removeCallbacks(reconnectTask);
+            uiHandler.postDelayed(reconnectTask, 800);
+        }
     }
 
     private void handleUsbIntent(Intent intent) {

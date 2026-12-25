@@ -68,9 +68,19 @@ public class CarLifeClient {
     }
 
     public void setSurface(Surface surface) {
+        Surface prev = this.targetSurface;
         this.targetSurface = surface;
-        if (surface != null && surface.isValid() && videoRunning && !decoder.isStarted()) {
-            decoder.start(surface, negotiatedWidth, negotiatedHeight);
+        if (surface == null || !surface.isValid()) {
+            // 返回车机桌面时 Surface 被销毁，必须立刻停止绑定旧 Surface 的 MediaCodec，
+            // 否则切回前台后 decoder.isStarted() 仍为 true 且持续往失效 Surface 渲染导致黑屏
+            decoder.stop();
+            return;
+        }
+        if (videoRunning && (prev != surface || !decoder.isStarted())) {
+            boolean ok = decoder.start(surface, negotiatedWidth, negotiatedHeight);
+            log("前台恢复 Surface，重建 H.264 解码器: " + (ok ? "成功" : "失败"));
+            // 立即请求手机重发 IDR 关键帧 + 切回前台，确保切回瞬间秒出画面
+            requestKeyFrameReset();
         }
     }
 
@@ -117,6 +127,7 @@ public class CarLifeClient {
         closeQuietly(audioTtsSocket);
         closeQuietly(audioVrSocket);
         cmdSocket = null;
+        decoder.clearCachedConfig();
         videoSocket = null;
         touchSocket = null;
         audioMediaSocket = null;
@@ -333,6 +344,7 @@ public class CarLifeClient {
             public void run() {
                 try {
                     sendCmd(CarLifeProtocol.MSG_CMD_VIDEO_ENCODER_RESET, null);
+                    sendCmd(CarLifeProtocol.MSG_CMD_GO_TO_FOREGROUND, null);
                     sendCmd(CarLifeProtocol.MSG_CMD_VIDEO_ENCODER_START, null);
                     log("已请求手机重置视频关键帧");
                 } catch (IOException ignored) {

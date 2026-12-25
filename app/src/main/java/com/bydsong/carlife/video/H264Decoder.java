@@ -19,6 +19,8 @@ public class H264Decoder {
     private volatile boolean started = false;
     private int width;
     private int height;
+    // 缓存最近一次收到的 SPS/PPS 配置帧，切回桌面重建解码器时立即重喂，确保秒出画面
+    private byte[] lastSpsPps = null;
 
     public synchronized boolean start(Surface surface, int width, int height) {
         stop();
@@ -36,6 +38,9 @@ public class H264Decoder {
             codec.start();
             inputBuffers = codec.getInputBuffers();
             started = true;
+            if (lastSpsPps != null && lastSpsPps.length > 0) {
+                feedBufferLocked(lastSpsPps, 0L, MediaCodec.BUFFER_FLAG_CODEC_CONFIG);
+            }
             return true;
         } catch (Throwable t) {
             stop();
@@ -43,23 +48,24 @@ public class H264Decoder {
         }
     }
 
+    public synchronized void clearCachedConfig() {
+        lastSpsPps = null;
+    }
+
     public synchronized void decodeFrame(byte[] data, long presentationTimeUs) {
-        if (!started || codec == null || data == null || data.length == 0) {
+        if (data == null || data.length == 0) {
+            return;
+        }
+        boolean isCfg = isConfigNal(data);
+        if (isCfg) {
+            lastSpsPps = new byte[data.length];
+            System.arraycopy(data, 0, lastSpsPps, 0, data.length);
+        }
+        if (!started || codec == null) {
             return;
         }
         try {
-            int inIndex = codec.dequeueInputBuffer(10000);
-            if (inIndex >= 0) {
-                ByteBuffer inBuf = inputBuffers[inIndex];
-                inBuf.clear();
-                if (data.length > inBuf.capacity()) {
-                    codec.queueInputBuffer(inIndex, 0, 0, presentationTimeUs, 0);
-                } else {
-                    inBuf.put(data);
-                    int flags = isConfigNal(data) ? MediaCodec.BUFFER_FLAG_CODEC_CONFIG : 0;
-                    codec.queueInputBuffer(inIndex, 0, data.length, presentationTimeUs, flags);
-                }
-            }
+            feedBufferLocked(data, presentationTimeUs, isCfg ? MediaCodec.BUFFER_FLAG_CODEC_CONFIG : 0);
 
             int outIndex = codec.dequeueOutputBuffer(bufferInfo, 0);
             while (outIndex >= 0 || outIndex == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED
@@ -70,6 +76,20 @@ public class H264Decoder {
                 outIndex = codec.dequeueOutputBuffer(bufferInfo, 0);
             }
         } catch (Throwable ignored) {
+        }
+    }
+
+    private void feedBufferLocked(byte[] data, long presentationTimeUs, int flags) {
+        int inIndex = codec.dequeueInputBuffer(10000);
+        if (inIndex >= 0) {
+            ByteBuffer inBuf = inputBuffers[inIndex];
+            inBuf.clear();
+            if (data.length > inBuf.capacity()) {
+                codec.queueInputBuffer(inIndex, 0, 0, presentationTimeUs, 0);
+            } else {
+                inBuf.put(data);
+                codec.queueInputBuffer(inIndex, 0, data.length, presentationTimeUs, flags);
+            }
         }
     }
 
