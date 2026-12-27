@@ -13,6 +13,7 @@ import android.hardware.usb.UsbInterface;
 import android.hardware.usb.UsbManager;
 import android.util.Log;
 
+import com.bydsong.carlife.net.NetworkHelper;
 import com.bydsong.carlife.protocol.CarLifeProtocol;
 
 import java.io.BufferedInputStream;
@@ -172,12 +173,32 @@ public class UsbAoaManager {
      * 扫描当前所有已插入车机 USB 口的设备
      */
     public void scanConnectedDevices() {
+        // 优先检测是否已有 USB 共享网络 (RNDIS) 网卡就绪
+        final String rndisGw = NetworkHelper.getUsbTetherGatewayIp();
+        if (rndisGw != null && NetworkHelper.isCarLifePortOpen(rndisGw, 350)) {
+            log("检测到 USB 共享网络 (RNDIS) 已就绪: " + rndisGw + "，直接走有线 TCP 投屏！");
+            if (listener != null) {
+                listener.onUsbAoaReady(rndisGw);
+            }
+            return;
+        }
+
         if (usbManager == null) {
-            log("当前设备不支持 USB Host");
+            if (rndisGw != null) {
+                log("USB 共享网络已连上手机 (" + rndisGw + ")，请在手机上打开 CarWith...");
+                if (listener != null) listener.onUsbAoaReady(rndisGw);
+            } else {
+                log("当前设备不支持 USB Host");
+            }
             return;
         }
         HashMap<String, UsbDevice> list = usbManager.getDeviceList();
         if (list == null || list.isEmpty()) {
+            if (rndisGw != null) {
+                log("检测到 USB 共享网络 (" + rndisGw + ")，发起有线 TCP 连接...");
+                if (listener != null) listener.onUsbAoaReady(rndisGw);
+                return;
+            }
             log("未检测到 USB 手机（请确认插在车机数据口并使用数据线）");
             return;
         }
@@ -189,18 +210,27 @@ public class UsbAoaManager {
                 return;
             }
         }
-        // 其次查找普通安卓手机设备并发起 AOA 切换
+        // 其次查找普通安卓手机设备（RNDIS+ADB 复合设备 / 普通 ADB 设备）
         for (UsbDevice dev : list.values()) {
             if (!isHubOrHid(dev)) {
                 probeDevice(dev);
                 return;
             }
         }
-        log("未找到可切换 AOA 的手机设备");
+        log("未找到可用的手机 USB 设备");
     }
 
     public void probeDevice(UsbDevice device) {
         if (usbManager == null || device == null) return;
+        // 如果 RNDIS 网卡已经就绪且 7240 已通，无需再申请 USB 权限抢占设备，直接走有线 TCP
+        String rndisGw = NetworkHelper.getUsbTetherGatewayIp();
+        if (rndisGw != null && NetworkHelper.isCarLifePortOpen(rndisGw, 300)) {
+            log("USB 共享网络 (RNDIS) 与 CarWith 均已就绪: " + rndisGw + "，免占 USB 直接投屏！");
+            if (listener != null) {
+                listener.onUsbAoaReady(rndisGw);
+            }
+            return;
+        }
         if (usbManager.hasPermission(device)) {
             handleAuthorizedDevice(device);
         } else {
@@ -215,9 +245,35 @@ public class UsbAoaManager {
         new Thread(new Runnable() {
             @Override
             public void run() {
+                // ===== 方案 1：优先检测 USB 网络共享 (RNDIS) + ADB 轻量唤醒 =====
+                String rndisGw = NetworkHelper.getUsbTetherGatewayIp();
+                if (rndisGw != null) {
+                    if (NetworkHelper.isCarLifePortOpen(rndisGw, 350)) {
+                        log("USB 共享网络 (RNDIS) 已就绪: " + rndisGw + "，直接走有线 TCP 投屏！");
+                        if (listener != null) listener.onUsbAoaReady(rndisGw);
+                        return;
+                    }
+                    // RNDIS 网口已通，但手机 CarWith 7240 尚未启动 -> 若有 ADB 接口则轻量唤醒并立刻释放 ADB
+                    if (UsbAdbBridge.findAdbInterface(device) != null) {
+                        stopBridge();
+                        boolean woke = adbBridge.wakeCarLifeAndRelease(usbManager, device, rndisGw);
+                        if (woke || NetworkHelper.isCarLifePortOpen(rndisGw, 500)) {
+                            log("ADB 轻量唤醒完成并已释放 USB，切换 RNDIS 有线 TCP (" + rndisGw + ") 投屏！");
+                            if (listener != null) listener.onUsbAoaReady(rndisGw);
+                            return;
+                        }
+                        log("ADB 唤醒未检测到 7240，仍保留 RNDIS 网关 (" + rndisGw + ") 等待手机打开 CarWith...");
+                        if (listener != null) listener.onUsbAoaReady(rndisGw);
+                        return;
+                    } else {
+                        log("USB 共享网络已就绪 (" + rndisGw + ")，无 ADB 接口，直接连接 RNDIS 网关...");
+                        if (listener != null) listener.onUsbAoaReady(rndisGw);
+                        return;
+                    }
+                }
+
+                // ===== 兜底方案：无 RNDIS 网卡时走原有 USB ADB / AOA 流程 =====
                 if (isAoaDevice(device)) {
-                    // 设备已处于 AOA 模式（如小米手机收到 Baidu CarLife AOA 唤起后自动进入配件模式，
-                    // PID=0x2D01/0x2D05 同时带 AOA + ADB 接口）：此时 CarWith 已自动开启 7240，直接走纯 USB ADB 6 通道最稳
                     if (UsbAdbBridge.findAdbInterface(device) != null) {
                         log("小米手机已进入 CarLife AOA+ADB 配件模式，启动高速 USB ADB 6 通道...");
                         stopBridge();
@@ -226,8 +282,6 @@ public class UsbAoaManager {
                         openAoaSession(device);
                     }
                 } else if (UsbAdbBridge.findAdbInterface(device) != null) {
-                    // 普通模式手机插线：先尝试用纯 USB ADB 连接（若手机已开启 7240 或能拉起 CarWith 则无需重枚举）；
-                    // 同时小米 CarWith 有线模式默认依赖 Baidu CarLife AOA 握手才会自动弹出并监听 7240
                     log("检测到普通模式手机 (ADB 可用)，启动纯 USB ADB 隧道并检测 CarWith...");
                     stopBridge();
                     adbBridge.start(usbManager, device);

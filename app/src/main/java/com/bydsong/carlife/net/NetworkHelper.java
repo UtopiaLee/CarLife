@@ -6,6 +6,8 @@ import android.net.wifi.WifiManager;
 
 import com.bydsong.carlife.protocol.CarLifeProtocol;
 
+import java.io.BufferedReader;
+import java.io.FileReader;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.Inet4Address;
@@ -41,6 +43,77 @@ public final class NetworkHelper {
     }
 
     private NetworkHelper() {}
+
+    /**
+     * 检测车机是否已通过 USB 网络共享 (RNDIS / CDC-Ether) 拿到 usb0/rndis0 网卡的手机网关 IP。
+     * 通过读取 /proc/net/route 解析 usb0 / rndis0 / ncm* 的默认网关（兼容 Android 4.2.2 API 17 无需 root）。
+     */
+    public static String getUsbTetherGatewayIp() {
+        String ifaceIp = null;
+        try {
+            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                NetworkInterface ni = ifaces.nextElement();
+                String name = ni.getName();
+                if (name == null || !ni.isUp() || ni.isLoopback()) continue;
+                String lower = name.toLowerCase();
+                if (!(lower.startsWith("usb") || lower.startsWith("rndis") || lower.startsWith("ncm"))) {
+                    continue;
+                }
+                Enumeration<InetAddress> addrs = ni.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    InetAddress addr = addrs.nextElement();
+                    if (addr instanceof Inet4Address && !addr.isLoopbackAddress()) {
+                        ifaceIp = addr.getHostAddress();
+                        break;
+                    }
+                }
+                if (ifaceIp != null) break;
+            }
+        } catch (Throwable ignored) {
+        }
+
+        // 1. 优先从 /proc/net/route 读取 usb*/rndis* 的默认网关 (Destination == 00000000)
+        BufferedReader br = null;
+        try {
+            br = new BufferedReader(new FileReader("/proc/net/route"));
+            String line;
+            while ((line = br.readLine()) != null) {
+                String[] parts = line.trim().split("\\s+");
+                if (parts.length < 3) continue;
+                String dev = parts[0].toLowerCase();
+                if (!(dev.startsWith("usb") || dev.startsWith("rndis") || dev.startsWith("ncm"))) {
+                    continue;
+                }
+                if ("00000000".equals(parts[1]) && !"00000000".equals(parts[2])) {
+                    long gwHex = Long.parseLong(parts[2], 16);
+                    String gw = intToIp((int) gwHex);
+                    if (isValidLanIp(gw)) {
+                        return gw;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (br != null) {
+                try { br.close(); } catch (Throwable ignored) {}
+            }
+        }
+
+        // 2. 若已存在 usb0/rndis0 网卡但未写默认路由，按常见 RNDIS 手机端网关推断
+        if (ifaceIp != null) {
+            if (ifaceIp.startsWith("192.168.42.")) {
+                return "192.168.42.129";
+            }
+            String prefix = getSubnetPrefix(ifaceIp);
+            if (prefix != null) {
+                if (isCarLifePortOpen(prefix + "129", 200)) return prefix + "129";
+                if (isCarLifePortOpen(prefix + "1", 200)) return prefix + "1";
+                return prefix + "129";
+            }
+        }
+        return null;
+    }
 
     public static String getHotspotGatewayIp(Context context) {
         try {
@@ -95,12 +168,15 @@ public final class NetworkHelper {
                 String foundSource = null;
                 String foundIp = null;
 
-                // 第 1 步：极速优先探测当前 Wi-Fi 热点网关 + 历史 IP（通常 50~200ms 秒连，适配任意品牌手机热点）
+                // 第 1 步：极速优先探测 USB 网络共享 (RNDIS) 网关 -> 当前 Wi-Fi 热点网关 -> 历史 IP
                 Set<String> quickTargets = new LinkedHashSet<String>();
+                String usbGw = getUsbTetherGatewayIp();
+                if (isValidLanIp(usbGw)) quickTargets.add(usbGw);
                 String gw = getHotspotGatewayIp(context);
                 if (isValidLanIp(gw)) quickTargets.add(gw);
                 if (isValidLanIp(lastIp)) quickTargets.add(lastIp);
                 // 常见品牌手机热点默认网关（小米/三星/OPPO/vivo/华为/苹果）
+                quickTargets.add("192.168.42.129");
                 quickTargets.add("192.168.43.1");
                 quickTargets.add("192.168.137.1");
                 quickTargets.add("172.20.10.1");
@@ -108,7 +184,13 @@ public final class NetworkHelper {
                 for (String ip : quickTargets) {
                     if (isCarLifePortOpen(ip, 350)) {
                         foundIp = ip;
-                        foundSource = ip.equals(gw) ? "当前热点网关" : "快速探测";
+                        if (ip.equals(usbGw)) {
+                            foundSource = "USB 共享网络 (RNDIS)";
+                        } else if (ip.equals(gw)) {
+                            foundSource = "当前热点网关";
+                        } else {
+                            foundSource = "快速探测";
+                        }
                         break;
                     }
                 }

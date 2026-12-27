@@ -34,6 +34,11 @@
                 android:resource="@xml/usb_device_filter" />
         </activity>
 
+        <service
+            android:name=".CarLifeWatchdogService"
+            android:enabled="true"
+            android:exported="false" />
+
         <receiver
             android:name=".BootReceiver"
             android:enabled="true"

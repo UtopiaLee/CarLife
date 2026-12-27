@@ -21,32 +21,29 @@ public class BootReceiver extends BroadcastReceiver {
         if (Intent.ACTION_BOOT_COMPLETED.equals(action)
                 || "android.intent.action.QUICKBOOT_POWERON".equals(action)
                 || "com.htc.intent.action.QUICKBOOT_POWERON".equals(action)) {
-            Log.d(TAG, "收到开机广播 (" + action + ")，正在自动启动 BYD CarLife");
-            launchMain(context, false);
+            Log.d(TAG, "收到开机广播 (" + action + ")，启动 BYD CarLife 后台自动发现服务");
+            startWatchdog(context, true);
         } else if (ConnectivityManager.CONNECTIVITY_ACTION.equals(action)) {
             try {
                 ConnectivityManager cm = (ConnectivityManager)
                         context.getSystemService(Context.CONNECTIVITY_SERVICE);
                 NetworkInfo info = cm != null ? cm.getActiveNetworkInfo() : null;
-                if (info != null && info.isConnected() && info.getType() == ConnectivityManager.TYPE_WIFI) {
-                    Log.d(TAG, "车机 Wi-Fi 已连接，通知 BYD CarLife 自动重连手机热点");
-                    launchMain(context, true);
+                if (info != null && info.isConnected()) {
+                    Log.d(TAG, "车机网络已连接 (type=" + info.getType() + ")，通知后台服务立即自动发现手机");
+                    startWatchdog(context, true);
                 }
             } catch (Throwable ignored) {
             }
         }
     }
 
-    private void launchMain(Context context, boolean fromWifi) {
+    private void startWatchdog(Context context, boolean checkNow) {
         try {
-            Intent i = new Intent(context, MainActivity.class);
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-            if (fromWifi) {
-                i.putExtra("from_wifi_connected", true);
-            }
-            context.startActivity(i);
+            Intent svc = new Intent(context, CarLifeWatchdogService.class);
+            svc.putExtra("check_now", checkNow);
+            context.startService(svc);
         } catch (Throwable t) {
-            Log.w(TAG, "自动拉起 MainActivity 失败: " + t.getMessage());
+            Log.w(TAG, "启动后台服务失败: " + t.getMessage());
         }
     }
 }

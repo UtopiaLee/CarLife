@@ -140,10 +140,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
         appendLog("BYD CarLife 已启动 (Android " + android.os.Build.VERSION.RELEASE
                 + ", 屏幕 " + autoRes[0] + "x" + autoRes[1] + ")");
 
-        handleUsbIntent(getIntent());
+        // 确保后台自动发现守护服务常驻运行
+        CarLifeWatchdogService.ensureStarted(this);
 
-        // 如果有历史 IP 且开启自动重连，启动后 1 秒自动尝试直连，上车即用
-        if (autoReconnect && savedIp != null && savedIp.trim().length() > 0) {
+        boolean handledIntent = handleStartupIntent(getIntent());
+
+        // 如果不是由服务指定 IP/USB 拉起，且开启自动重连，启动后 1 秒自动发现并直连
+        if (!handledIntent && autoReconnect && savedIp != null && savedIp.trim().length() > 0) {
             uiHandler.postDelayed(reconnectTask, 1000);
         }
     }
@@ -152,8 +155,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        handleUsbIntent(intent);
-        if (intent != null && intent.getBooleanExtra("from_wifi_connected", false)) {
+        if (!handleStartupIntent(intent)
+                && intent != null && intent.getBooleanExtra("from_wifi_connected", false)) {
             onWifiConnectedRefreshAndConnect();
         }
     }
@@ -214,11 +217,22 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
                     @Override
                     public void run() {
                         discovering = false;
+                        // 若已存在 USB 共享网络 (RNDIS) 网卡但手机 7240 未启动，自动触发一次 ADB 轻量唤醒
+                        String usbGw = NetworkHelper.getUsbTetherGatewayIp();
+                        if (usbGw != null) {
+                            ipInput.setText(usbGw);
+                            appendLog("检测到 USB 共享网络 (" + usbGw + ") 但 7240 未就绪，尝试 ADB 轻量唤醒 CarWith...");
+                            statusText.setText("USB 网络已通，正在唤醒 CarWith...");
+                            if (usbAoaManager != null && !userManualDisconnect && !isFinishing() && !client.isRunning()) {
+                                usbAoaManager.scanConnectedDevices();
+                                return;
+                            }
+                        }
                         String gw = NetworkHelper.getHotspotGatewayIp(MainActivity.this);
                         if (gw != null && gw.length() > 0 && !"0.0.0.0".equals(gw)) {
                             ipInput.setText(gw);
                         }
-                        appendLog("暂未发现 CarWith 手机（请确认手机已开启热点并打开 CarWith）");
+                        appendLog("暂未发现 CarWith 手机（请确认手机已开启热点/USB共享网络并打开 CarWith）");
                         statusText.setText("未发现手机，等待重试...");
                         if (autoReconnect && !userManualDisconnect && !isFinishing() && !client.isRunning()) {
                             uiHandler.removeCallbacks(reconnectTask);
@@ -230,14 +244,41 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
         });
     }
 
-    private void handleUsbIntent(Intent intent) {
-        if (intent != null && UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(intent.getAction())) {
+    private boolean handleStartupIntent(Intent intent) {
+        if (intent == null) return false;
+        String autoIp = intent.getStringExtra(CarLifeWatchdogService.EXTRA_AUTO_CONNECT_IP);
+        if (autoIp != null && autoIp.trim().length() > 0) {
+            String src = intent.getStringExtra(CarLifeWatchdogService.EXTRA_AUTO_CONNECT_SOURCE);
+            appendLog("后台服务发现手机 IP: " + autoIp + (src != null ? " (" + src + ")" : "") + "，立即自动连接...");
+            ipInput.setText(autoIp.trim());
+            userManualDisconnect = false;
+            if (client != null && !client.isRunning()) {
+                uiHandler.removeCallbacks(reconnectTask);
+                uiHandler.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (client != null && !client.isRunning()) {
+                            startConnect();
+                        }
+                    }
+                }, 300);
+            }
+            return true;
+        }
+        if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(intent.getAction())
+                || intent.getBooleanExtra(CarLifeWatchdogService.EXTRA_AUTO_USB_TRIGGER, false)) {
             UsbDevice dev = (UsbDevice) intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
+            userManualDisconnect = false;
             if (dev != null && usbAoaManager != null) {
                 appendLog("USB 插入自动触发连接...");
                 usbAoaManager.probeDevice(dev);
+            } else if (usbAoaManager != null) {
+                appendLog("后台服务触发 USB 自动扫描连接...");
+                usbAoaManager.scanConnectedDevices();
             }
+            return true;
         }
+        return false;
     }
 
     private void setupButtons() {
@@ -493,6 +534,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
 
     @Override
     public void onStateChanged(final boolean connected, final String status) {
+        CarLifeWatchdogService.setProjectionActive(connected);
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
@@ -585,6 +627,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        CarLifeWatchdogService.setProjectionActive(false);
         uiHandler.removeCallbacks(reconnectTask);
         if (usbAoaManager != null) {
             usbAoaManager.unregister();

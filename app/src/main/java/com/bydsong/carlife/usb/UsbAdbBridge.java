@@ -147,6 +147,105 @@ public class UsbAdbBridge {
         }, "CarLife-USB-ADB").start();
     }
 
+    /**
+     * 轻量唤醒模式（专用于 RNDIS USB 共享网络）：
+     * 仅短暂占用 ADB 接口 -> 完成 CNXN/AUTH 握手 -> 执行 am start 拉起手机端 CarWith/CarLife
+     * -> 等待手机 7240 监听就绪 -> 立即释放 ADB 接口，不建立 127.0.0.1 隧道。
+     * 后续全部音视频与触控流量 100% 走 RNDIS 有线 TCP/IP。
+     */
+    public boolean wakeCarLifeAndRelease(UsbManager usbManager, UsbDevice device, String rndisGatewayIp) {
+        stop();
+        UsbInterface intf = findAdbInterface(device);
+        if (intf == null) {
+            log("RNDIS 轻量唤醒：未找到 ADB 接口");
+            return false;
+        }
+        UsbDeviceConnection conn = usbManager.openDevice(device);
+        if (conn == null) {
+            log("RNDIS 轻量唤醒：打开 USB 设备失败");
+            return false;
+        }
+        if (!conn.claimInterface(intf, true)) {
+            log("RNDIS 轻量唤醒：占用 ADB 接口失败");
+            conn.close();
+            return false;
+        }
+        UsbEndpoint inEp = null;
+        UsbEndpoint outEp = null;
+        for (int i = 0; i < intf.getEndpointCount(); i++) {
+            UsbEndpoint ep = intf.getEndpoint(i);
+            if (ep.getType() == UsbConstants.USB_ENDPOINT_XFER_BULK) {
+                if (ep.getDirection() == UsbConstants.USB_DIR_IN) inEp = ep;
+                else outEp = ep;
+            }
+        }
+        if (inEp == null || outEp == null) {
+            conn.releaseInterface(intf);
+            conn.close();
+            return false;
+        }
+        try {
+            rsaKeyPair = loadOrCreateKeyPair();
+        } catch (Throwable t) {
+            conn.releaseInterface(intf);
+            conn.close();
+            return false;
+        }
+
+        this.usbConn = conn;
+        this.usbIntf = intf;
+        this.epIn = inEp;
+        this.epOut = outEp;
+        this.running = true;
+        this.cnxnReady = false;
+        this.authReceived = false;
+        this.sentSignature = false;
+
+        try {
+            log("RNDIS 已就绪但 7240 未启动，使用 ADB 轻量唤醒手机 CarWith...");
+            startUsbReader();
+            byte[] banner = "host::\0".getBytes("UTF-8");
+            sendAdbPacket(A_CNXN, ADB_VERSION, 4096, banner);
+
+            long deadline = System.currentTimeMillis() + 12000L;
+            long lastRetry = System.currentTimeMillis();
+            while (running && !cnxnReady && System.currentTimeMillis() < deadline) {
+                try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                if (!authReceived && !cnxnReady && System.currentTimeMillis() - lastRetry >= 2000L) {
+                    lastRetry = System.currentTimeMillis();
+                    try {
+                        sendAdbPacket(A_CNXN, ADB_VERSION, MAX_PAYLOAD, banner);
+                    } catch (Exception ignored) {}
+                }
+            }
+            if (!running || !cnxnReady) {
+                log("RNDIS ADB 唤醒握手超时（请在手机上允许 USB 调试）");
+                return false;
+            }
+
+            launchXiaomiCarWith();
+
+            // 额外确认 RNDIS 网关上的 7240 端口已可 TCP 直连
+            if (rndisGatewayIp != null) {
+                for (int i = 0; i < 6 && running; i++) {
+                    if (com.bydsong.carlife.net.NetworkHelper.isCarLifePortOpen(rndisGatewayIp, 350)) {
+                        log("RNDIS 网关 " + rndisGatewayIp + ":7240 已就绪，立即释放 ADB 接口！");
+                        return true;
+                    }
+                    try { Thread.sleep(500); } catch (InterruptedException ignored) {}
+                }
+            }
+            String chk = runShellCommandForOutput("grep -q ':1C48 ' /proc/net/tcp /proc/net/tcp6 2>/dev/null && echo READY");
+            return chk != null && chk.contains("READY");
+        } catch (Throwable t) {
+            log("RNDIS ADB 唤醒异常: " + t.getMessage());
+            return false;
+        } finally {
+            // 无论唤醒成功与否，立刻释放 ADB 接口，绝不长期占用 USB
+            stop();
+        }
+    }
+
     public void stop() {
         running = false;
         cnxnReady = false;
